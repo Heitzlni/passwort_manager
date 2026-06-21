@@ -8,15 +8,19 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Casino
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 
 /**
  * Shared add / edit form. When [initial] is null we're creating a
@@ -134,7 +138,64 @@ fun AddEditScreen(
                 )
             }
 
-            FormField("2FA secret (Base32, optional)", totpSecret, { totpSecret = it })
+            // TOTP field + QR scan button. The scanner is ZXing —
+            // FOSS, fully on-device, no Google Play Services. Accepts
+            // both raw Base32 secrets and full otpauth:// URLs.
+            var scanError by remember { mutableStateOf<String?>(null) }
+            val scanLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+                contract = ScanContract(),
+            ) { result ->
+                val raw = result.contents
+                if (raw.isNullOrEmpty()) {
+                    // User cancelled — silent.
+                    return@rememberLauncherForActivityResult
+                }
+                val secret = parseTotpSecret(raw)
+                if (secret == null) {
+                    scanError = "QR code didn't contain a TOTP secret."
+                } else {
+                    totpSecret = secret
+                    scanError = null
+                }
+            }
+            Column {
+                OutlinedTextField(
+                    value = totpSecret,
+                    onValueChange = { totpSecret = it },
+                    label = { Text("2FA secret (Base32, optional)") },
+                    singleLine = true,
+                    trailingIcon = {
+                        IconButton(onClick = {
+                            val opts = ScanOptions()
+                                .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                .setPrompt("Point at the TOTP QR code")
+                                .setBeepEnabled(false)
+                                // Keep the scanner in portrait — its
+                                // default is sensor-orientation, which
+                                // unexpectedly flips to landscape on
+                                // most phones.
+                                .setOrientationLocked(true)
+                                .setCaptureActivity(
+                                    com.journeyapps.barcodescanner.CaptureActivity::class.java,
+                                )
+                            scanLauncher.launch(opts)
+                        }) {
+                            Icon(
+                                Icons.Default.QrCodeScanner,
+                                contentDescription = "Scan QR code",
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (scanError != null) {
+                    Text(
+                        scanError!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
 
             FormField(
                 label = "Notes",
@@ -181,6 +242,32 @@ fun AddEditScreen(
             },
         )
     }
+}
+
+/** Pull a Base32 TOTP secret out of either a raw secret string or a
+ *  full otpauth:// URL. Returns null if the input doesn't look like
+ *  either. */
+private fun parseTotpSecret(raw: String): String? {
+    if (raw.startsWith("otpauth://", ignoreCase = true)) {
+        // otpauth://totp/Issuer:user?secret=BASE32&issuer=Issuer&...
+        val uri = try {
+            android.net.Uri.parse(raw)
+        } catch (_: Throwable) {
+            return null
+        }
+        if (!uri.host.equals("totp", ignoreCase = true)) return null
+        val secret = uri.getQueryParameter("secret")?.uppercase()
+        if (secret.isNullOrEmpty() || !looksLikeBase32(secret)) return null
+        return secret
+    }
+    // Bare value — accept if it parses as Base32.
+    val cleaned = raw.replace(" ", "").uppercase()
+    return if (looksLikeBase32(cleaned)) cleaned else null
+}
+
+private fun looksLikeBase32(s: String): Boolean {
+    if (s.isEmpty()) return false
+    return s.all { it in 'A'..'Z' || it in '2'..'7' || it == '=' }
 }
 
 @Composable

@@ -55,6 +55,42 @@ class PasswortAccessibilityService : AccessibilityService() {
          *  plus a couple of other common bullets seen in the wild. */
         private val MASK_GLYPHS = setOf('•', '●', '*', '·', '○', '∙', '◌', '⬤')
 
+        /** Words that signal "this field is specifically a password" —
+         *  matched against hintText, contentDescription, and resource
+         *  IDs. Used by the login-form heuristic so a password node
+         *  with no sibling username can still qualify as a login form
+         *  if its own metadata mentions password. */
+        private val PASSWORD_KEYWORDS = listOf(
+            "password", "passwort", "pwd", "pass_word", "passw", "passcode",
+        )
+
+        /** Words that signal a field is *specifically* a username /
+         *  email / user-identifier input. A plain "is editable text"
+         *  isn't enough — Spotify's search bar and WhatsApp's caption
+         *  field would qualify under the loose version and cause false
+         *  positives. We only count siblings that match one of these. */
+        private val USERNAME_KEYWORDS = listOf(
+            "user", "email", "e_mail", "e-mail", "mail",
+            "login", "identifier", "account", "phone",
+            "benutzer", "nutzer", "anmelde",
+        )
+
+        /** Phrases that, when present in a *short* visible text node
+         *  near the password field, signal "this is a login screen".
+         *  Kept conservative on purpose — long generic words like
+         *  "login" or "register" trip on app menu items ("Logout",
+         *  "Register your phone in WhatsApp settings") that aren't
+         *  login forms. Pair this with the short-text guard in
+         *  treeHasLoginContext. */
+        private val LOGIN_CONTEXT_PHRASES = listOf(
+            "sign in", "sign-in",
+            "log in", "log-in",
+            "anmelden", "einloggen",
+            "welcome back", "willkommen zurück",
+            "se connecter", "iniciar sesión",
+            "create account", "konto erstellen",
+        )
+
         /** Lowercase substrings we treat as "this clickable was the
          *  Login / Sign-in button". Used to fire save-on-submit even
          *  when the form doesn't disappear immediately after the
@@ -66,6 +102,37 @@ class PasswortAccessibilityService : AccessibilityService() {
             "anmelden", "einloggen", "weiter",
             "se connecter", "iniciar sesión",
             "submit", "continue", "next",
+        )
+
+        /** Browsers — always allowed for accessibility autofill since
+         *  they're the canonical use case (the system Autofill Framework
+         *  can't see web form content reliably in all of them). Users
+         *  don't need to opt in to browsers individually. */
+        val BROWSER_PACKAGES = setOf(
+            "com.android.chrome",
+            "com.chrome.beta", "com.chrome.canary", "com.chrome.dev",
+            "org.mozilla.firefox",
+            "org.mozilla.firefox_beta",
+            "org.mozilla.fenix",
+            "org.mozilla.fennec_fdroid",
+            "org.mozilla.focus",
+            "org.mozilla.klar",
+            "com.brave.browser",
+            "com.brave.browser_beta",
+            "com.brave.browser_nightly",
+            "com.duckduckgo.mobile.android",
+            "com.microsoft.emmx", // Edge
+            "com.opera.browser",
+            "com.opera.browser.beta",
+            "com.opera.mini.native",
+            "com.opera.gx",
+            "com.sec.android.app.sbrowser", // Samsung Internet
+            "com.sec.android.app.sbrowser.beta",
+            "com.vivaldi.browser",
+            "com.kiwibrowser.browser",
+            "acr.browser.lightning",
+            "us.spotco.fennec_dos",
+            "io.github.huskydg.fmd", // Fennec-based forks
         )
 
         const val ACTION_FILL = "com.example.passwort_manager.ACTION_A11Y_FILL"
@@ -89,9 +156,16 @@ class PasswortAccessibilityService : AccessibilityService() {
      *  prevents the notification from re-firing on every UI event in
      *  the same screen state. */
     private var lastFillKey: String? = null
-    /** Set of system / on-device-UI packages whose forms we don't want
-     *  to react to. Their "passwords" aren't user-domain credentials —
-     *  they're the SIM PIN, lock pattern, etc. */
+    /** Hard-block list — packages where we ALWAYS skip the accessibility
+     *  service, even if the user added them to their allowlist. Limited
+     *  to genuine system surfaces whose "password" field is the device
+     *  PIN / SIM PIN / lock-pattern, not a user-domain credential.
+     *
+     *  Noisy consumer apps (chat composers, music search bars, etc.)
+     *  used to live here too, but that meant a user who DID want
+     *  accessibility autofill for, say, Spotify couldn't get it. They're
+     *  now handled by the default-deny + allowlist flow: silent until
+     *  the user opts the app in via Settings → Accessibility-fill apps. */
     private val systemPackageBlocklist = setOf(
         "android",
         "com.android.systemui",
@@ -102,7 +176,6 @@ class PasswortAccessibilityService : AccessibilityService() {
         "com.google.android.gms",
         "com.google.android.googlequicksearchbox",
         "com.google.android.apps.nexuslauncher",
-        // Nothing OS launcher / system UI variants
         "com.nothing.launcher",
         "com.nothing.systemui",
     )
@@ -148,9 +221,10 @@ class PasswortAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val ev = event ?: return
-        // Only react when the vault is unlocked; otherwise we have
-        // nothing to suggest.
-        if (!VaultState.isUnlocked) return
+        // We process events regardless of vault lock state — when
+        // locked we still want to surface an "Unlock to fill" chip so
+        // the user can act on it. Per-stage lock checks below decide
+        // which notification we actually post.
 
         val pkg = ev.packageName?.toString().orEmpty()
         if (pkg.isEmpty() || pkg == packageName) return // skip ourselves
@@ -158,10 +232,33 @@ class PasswortAccessibilityService : AccessibilityService() {
         // we should save — they're the device PIN itself.
         if (pkg in systemPackageBlocklist) return
 
+        // Default-deny: only fire for browsers (hardcoded) or apps the
+        // user explicitly added to the allowlist in Settings. This is
+        // the architectural fix for false-positive chips / save prompts
+        // in chat apps, search bars, photo composers, etc. Mirrors the
+        // approach KeePassDX / Bitwarden / 1Password use.
+        //
+        // Exception: when the user has explicitly initiated a Quick-Fill
+        // request via the QS tile, we honor it regardless of allowlist —
+        // they showed clear intent by tapping the tile and picking an
+        // account. Without this exception Discord (etc.) wouldn't even
+        // receive the inject after the picker closes.
+        val hasPendingQuickFill = pendingFillRequest != null
+        if (!hasPendingQuickFill &&
+            pkg !in BROWSER_PACKAGES &&
+            pkg !in AppSettings.accessibilityAllowedApps
+        ) {
+            return
+        }
+
         // Window switch — the prior package's "Tap to fill" prompt is
         // about a screen that's no longer in front of the user. Drop it.
+        // Also reset the de-dupe key so that re-entering a login screen
+        // (close Discord → reopen Discord) re-fires the chip instead of
+        // silently swallowing it as a "we already showed this" event.
         if (ev.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             cancelStaleFillNotifs(currentPkg = pkg)
+            lastFillKey = null
         }
 
         when (ev.eventType) {
@@ -332,18 +429,34 @@ class PasswortAccessibilityService : AccessibilityService() {
         // Find the username field in the same form.
         val userNode = findUsernameField(root, pwNode)
         val webDomain = extractWebDomain(root)
-        val matches = VaultState.findByHostOrPackage(
-            webDomain = webDomain,
-            packageName = pkg,
-        )
 
-        // De-dupe: if we already surfaced a notification for this
-        // exact (pwNode-id, match-set), don't re-fire.
-        val key = "$pkg|${pwNode.viewIdResourceName}|${matches.firstOrNull()?.name.orEmpty()}"
-        if (key != lastFillKey) {
-            lastFillKey = key
-            if (matches.isNotEmpty()) {
-                showFillNotification(matches.first(), webDomain.ifEmpty { pkg })
+        // Branch on vault lock state. When unlocked we can look up
+        // matches and propose a specific account. When locked we
+        // post a generic "Unlock to fill" chip; tapping it opens
+        // LockedFillActivity which prompts for the master, unlocks,
+        // looks up matches, queues a fill, and returns the user to
+        // the source app.
+        if (VaultState.isUnlocked) {
+            val matches = VaultState.findByHostOrPackage(
+                webDomain = webDomain,
+                packageName = pkg,
+            )
+            Log.i(
+                TAG,
+                "checkForFillSuggestion: pkg=$pkg host=$webDomain matches=${matches.size}",
+            )
+            val key = "$pkg|${pwNode.viewIdResourceName}|${matches.firstOrNull()?.name.orEmpty()}"
+            if (key != lastFillKey) {
+                lastFillKey = key
+                if (matches.isNotEmpty()) {
+                    showFillNotification(matches.first(), webDomain.ifEmpty { pkg })
+                }
+            }
+        } else {
+            val key = "LOCKED|$pkg|${pwNode.viewIdResourceName}"
+            if (key != lastFillKey) {
+                lastFillKey = key
+                showLockedFillNotification(webDomain.ifEmpty { pkg }, pkg)
             }
         }
 
@@ -408,19 +521,107 @@ class PasswortAccessibilityService : AccessibilityService() {
     // ===================== Tree walking =====================
 
     private fun findPasswordField(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        return findFirst(root) { isPasswordNode(it) && it.isEditable && it.isVisibleToUser }
+        // Only accept nodes that explicitly carry the AccessibilityNodeInfo
+        // .isPassword flag. The inputType-fallback heuristic was the
+        // source of most false positives — Spotify's search bar,
+        // WhatsApp's caption field, and various Compose inputs trip the
+        // inputType-variation check without being passwords. The
+        // isPassword flag has been reliable since API 18; modern Android
+        // apps and Compose set it correctly.
+        val candidate = findFirst(root) {
+            it.isPassword && it.isEditable && it.isVisibleToUser
+        } ?: return null
+        // Even the strong isPassword flag isn't enough by itself —
+        // Compose apps mark PIN entries, "delete account" prompts,
+        // settings password-change fields and the like with the same
+        // flag. Require corroborating signals that this is a real
+        // login form (KeePassDX / Bitwarden's approach).
+        val ok = looksLikeLoginForm(root, candidate)
+        if (!ok) {
+            // Diagnostic: log which corroborating signals we did /
+            // didn't find so we can tell why a legitimate login form
+            // (e.g. PS / Battle.net in a webview) might be rejected.
+            val hasUser = findUsernameField(root, candidate) != null
+            val pwMention = nodeMentionsPassword(candidate)
+            val ctx = treeHasLoginContext(root)
+            Log.i(
+                TAG,
+                "REJECT password field — userLike=$hasUser pwMention=$pwMention loginPhrase=$ctx",
+            )
+        }
+        return if (ok) candidate else null
     }
 
-    /** Heuristic: the username field is the text field nearest above
-     *  the password field. We walk back through the focusable parents,
-     *  then forward through their first-level children, picking the
-     *  first text-like editable that's not the password. */
+    /** Multi-signal login-form heuristic. Strict 2-of-3 rule — single
+     *  signals aren't reliable enough on real-world Android UIs.
+     *
+     *  Why a single signal isn't enough:
+     *    - Spotify's playlist search bar has a sibling filter input,
+     *      so a "lone sibling text editable" check would pass.
+     *    - WhatsApp's photo caption sits next to a search field.
+     *    - Tons of apps have "Sign in" in their settings sidebar,
+     *      so a plain "tree contains login phrase" check is loose.
+     *
+     *  Signals (need at least two):
+     *    1. A *username-like* sibling field — text-editable whose
+     *       hintText / resource-id / contentDescription contains
+     *       email / user / login / etc. Plain text inputs don't count.
+     *    2. The password node's own hintText, resource-id, or
+     *       contentDescription mentions password / pwd / passwort.
+     *    3. Visible non-editable text on the screen contains a login
+     *       phrase like "Sign in", "Log in", "Anmelden", "Welcome back". */
+    private fun looksLikeLoginForm(
+        root: AccessibilityNodeInfo,
+        pwNode: AccessibilityNodeInfo,
+    ): Boolean {
+        var signals = 0
+        if (findUsernameField(root, pwNode) != null) signals++
+        if (nodeMentionsPassword(pwNode)) signals++
+        if (treeHasLoginContext(root)) signals++
+        return signals >= 2
+    }
+
+    private fun nodeMentionsPassword(node: AccessibilityNodeInfo): Boolean {
+        val id = node.viewIdResourceName.orEmpty().lowercase()
+        val hint = node.hintText?.toString()?.lowercase().orEmpty()
+        val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
+        return PASSWORD_KEYWORDS.any { kw ->
+            id.contains(kw) || hint.contains(kw) || desc.contains(kw)
+        }
+    }
+
+    /** True if any visible non-editable text node anywhere in [root]
+     *  contains a login-page indicator phrase. Cheap: just walks the
+     *  tree once and string-matches. Bounded by tree size, which is
+     *  small for app screens (a few hundred nodes). */
+    private fun treeHasLoginContext(root: AccessibilityNodeInfo): Boolean {
+        var found = false
+        walkPreorder(root) { node ->
+            val txt = node.text?.toString()?.lowercase().orEmpty()
+            if (txt.isNotEmpty() && txt.length <= 80) {
+                if (LOGIN_CONTEXT_PHRASES.any { txt.contains(it) }) {
+                    found = true
+                    return@walkPreorder false
+                }
+            }
+            true
+        }
+        return found
+    }
+
+    /** The username field for a real login form is a text-editable
+     *  whose metadata (hint / resource-id / content-description)
+     *  identifies it as an email / user / login input. Plain text
+     *  editables (search bars, message composers, caption fields)
+     *  do NOT qualify — that's how we used to misfire in Spotify
+     *  and WhatsApp.
+     *
+     *  Returns the username-LIKE editable nearest above the password
+     *  field (i.e. the most recent one in pre-order tree walking). */
     private fun findUsernameField(
         root: AccessibilityNodeInfo,
         pwNode: AccessibilityNodeInfo,
     ): AccessibilityNodeInfo? {
-        // Collect candidate text inputs in tree order, return the last
-        // one before the password (i.e. the nearest preceding).
         val pwId = pwNode.uniqueIdSafe()
         val candidates = mutableListOf<AccessibilityNodeInfo>()
         var foundPw = false
@@ -429,7 +630,9 @@ class PasswortAccessibilityService : AccessibilityService() {
                 foundPw = true
                 return@walkPreorder !foundPw
             }
-            if (isTextLikeNode(node) && node.isEditable && node.isVisibleToUser) {
+            if (isTextLikeNode(node) && node.isEditable && node.isVisibleToUser &&
+                isUsernameLikeNode(node)
+            ) {
                 candidates += node
             }
             true
@@ -437,17 +640,45 @@ class PasswortAccessibilityService : AccessibilityService() {
         return candidates.lastOrNull()
     }
 
+    /** True if [node]'s metadata identifies it as an email / username /
+     *  account-identifier field. Plain text editables (search bars,
+     *  message composers, captions) are deliberately excluded. */
+    private fun isUsernameLikeNode(node: AccessibilityNodeInfo): Boolean {
+        val id = node.viewIdResourceName.orEmpty().lowercase()
+        val hint = node.hintText?.toString()?.lowercase().orEmpty()
+        val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
+        return USERNAME_KEYWORDS.any { kw ->
+            id.contains(kw) || hint.contains(kw) || desc.contains(kw)
+        }
+    }
+
     private fun extractWebDomain(root: AccessibilityNodeInfo): String {
-        // Some browsers expose the URL bar's text via accessibility.
-        // Walk and look for nodes that look like URL bars.
+        // Browsers expose the URL bar's current address via accessibility,
+        // but the resource ID varies per browser. Cover the common ones:
+        //   - Chrome / Brave / Edge: "url_bar"
+        //   - generic AOSP fork:     "location_bar", "address_bar"
+        //   - Firefox (Fenix):       "mozac_browser_toolbar_url_view"
+        //   - DuckDuckGo:            "omnibarTextInput"
+        //   - misc forks:            "toolbar_url", "browser_url_text"
+        // Without these aliases, Firefox falls back to package name
+        // (org.mozilla.firefox) which doesn't match any vault host.
         var found = ""
         walkPreorder(root) { node ->
             val id = node.viewIdResourceName.orEmpty().lowercase()
-            if (id.contains("url_bar") || id.contains("location_bar") ||
-                id.contains("address_bar")
-            ) {
-                found = node.text?.toString().orEmpty()
-                return@walkPreorder false
+            val matches = id.contains("url_bar") ||
+                id.contains("location_bar") ||
+                id.contains("address_bar") ||
+                id.contains("url_view") ||
+                id.contains("mozac_browser_toolbar") ||
+                id.contains("omnibar") ||
+                id.contains("toolbar_url") ||
+                id.contains("browser_url")
+            if (matches) {
+                val text = node.text?.toString().orEmpty()
+                if (text.isNotEmpty()) {
+                    found = text
+                    return@walkPreorder false
+                }
             }
             true
         }
@@ -584,6 +815,39 @@ class PasswortAccessibilityService : AccessibilityService() {
         // Track so we can cancel proactively when the user is clearly
         // past needing this suggestion.
         activeFillNotifByPkg[lastPackageWithPassword.orEmpty().ifEmpty { host }] = notifId
+        nm.notify(notifId, notif)
+    }
+
+    /** Locked-vault counterpart to [showFillNotification]. Tapping
+     *  this chip opens [LockedFillActivity] which prompts for the
+     *  master password / biometric, unlocks the vault, looks up
+     *  matching accounts for the captured (host, pkg), queues a
+     *  Quick-Fill via [queueQuickFill], and finishes back to the
+     *  source app. */
+    private fun showLockedFillNotification(host: String, pkg: String) {
+        val intent = Intent(this, LockedFillActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            putExtra(LockedFillActivity.EXTRA_HOST, host)
+            putExtra(LockedFillActivity.EXTRA_PACKAGE, pkg)
+        }
+        val pi = PendingIntent.getActivity(
+            this, ("locked_" + pkg).hashCode(), intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notif = NotificationCompat.Builder(this, FILL_CHANNEL)
+            .setSmallIcon(R.drawable.ic_lock_status)
+            .setColor(0xFF9C82FF.toInt())
+            .setContentTitle("Unlock to fill")
+            .setContentText("Tap to unlock and fill credentials for $host")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setAutoCancel(true)
+            .setTimeoutAfter(20_000L)
+            .setContentIntent(pi)
+            .build()
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val notifId = ("fillLocked_" + host).hashCode()
+        activeFillNotifByPkg[pkg] = notifId
         nm.notify(notifId, notif)
     }
 

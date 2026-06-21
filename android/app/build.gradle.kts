@@ -123,6 +123,10 @@ dependencies {
     implementation(libs.androidx.fragment)
     implementation(libs.androidx.autofill)
     implementation(libs.androidx.credentials)
+    // ZXing barcode scanner — fully on-device, FOSS (Apache 2.0), no
+    // Google Play Services dependency. The journeyapps wrapper gives
+    // us a ready-made scanner activity invokable via ActivityResult.
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)

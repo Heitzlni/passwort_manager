@@ -217,7 +217,7 @@ class AutofillActivity : FragmentActivity() {
 }
 
 @Composable
-private fun UnlockForAutofill(
+internal fun UnlockForAutofill(
     host: String,
     onCancel: () -> Unit,
     onUnlocked: (List<Account>) -> Unit,
@@ -413,7 +413,7 @@ private fun UnlockForAutofill(
  * success" callback (push the accounts back into the autofill
  * framework instead of swapping the main UI screen).
  */
-private fun runAutofillBiometricUnlock(
+internal fun runAutofillBiometricUnlock(
     activity: FragmentActivity,
     scope: kotlinx.coroutines.CoroutineScope,
     vaultFile: File,

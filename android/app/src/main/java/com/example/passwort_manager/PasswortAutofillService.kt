@@ -49,6 +49,44 @@ class PasswortAutofillService : AutofillService() {
         const val EXTRA_AUTOFILL_HINTS = "pwm_autofill_hints"
         const val EXTRA_WEB_DOMAIN = "pwm_web_domain"
         const val EXTRA_PACKAGE_NAME = "pwm_package_name"
+
+        /** Packages where we never want to offer chips or save prompts,
+         *  even when their forms happen to look login-shaped. Kept in
+         *  sync with PasswortAccessibilityService.systemPackageBlocklist —
+         *  both paths feed the same UX (Autofill Framework chips vs
+         *  accessibility notifications), so a misfire on either is a
+         *  misfire to the user. */
+        private val NOISY_APP_BLOCKLIST = setOf(
+            "android",
+            "com.android.systemui",
+            "com.android.settings",
+            "com.android.keyguard",
+            "com.android.inputmethod.latin",
+            "com.android.permissioncontroller",
+            "com.google.android.gms",
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.apps.nexuslauncher",
+            "com.nothing.launcher",
+            "com.nothing.systemui",
+            "com.whatsapp",
+            "com.whatsapp.w4b",
+            "com.spotify.music",
+            "com.openai.chatgpt",
+            "com.anthropic.claude",
+            "com.anthropic.android",
+            "ai.anthropic.claude",
+            "com.google.android.apps.bard", // Google Gemini
+            "com.microsoft.copilot",
+            "com.instagram.android",
+            "com.zhiliaoapp.musically",
+            "com.ss.android.ugc.trill",
+            "com.snapchat.android",
+            "com.facebook.katana",
+            "com.facebook.orca",
+            "com.google.android.youtube",
+            "com.google.android.apps.maps",
+            "com.google.android.apps.messaging",
+        )
     }
 
     override fun onFillRequest(
@@ -68,10 +106,40 @@ class PasswortAutofillService : AutofillService() {
         val parsed = parseStructure(structure)
         Log.i(
             TAG,
-            "  parsed: host='${parsed.host()}' fields=${parsed.fields.size}",
+            "  parsed: host='${parsed.host()}' pkg='${parsed.packageName}' fields=${parsed.fields.size}",
         )
+
+        // Skip our own app — the system Autofill Framework otherwise
+        // asks us to autofill our own AddEditScreen's password field
+        // when the user adds a new entry, producing a "save account?"
+        // chip on our own form.
+        if (parsed.packageName == packageName) {
+            Log.i(TAG, "  → exit: ignoring self-package")
+            callback.onSuccess(null)
+            return
+        }
+
+        // Blocklist: noisy apps that aren't real login surfaces. Mirrors
+        // the accessibility service's list so a chip doesn't appear in
+        // Spotify's search bar / WhatsApp's caption / ChatGPT's chat
+        // composer / etc.
+        if (parsed.packageName in NOISY_APP_BLOCKLIST) {
+            Log.i(TAG, "  → exit: blocklisted package")
+            callback.onSuccess(null)
+            return
+        }
+
         if (parsed.fields.isEmpty()) {
             Log.i(TAG, "  → exit: no username/password fields detected in this form")
+            callback.onSuccess(null)
+            return
+        }
+        // Require a password field, not just any input. A bare text
+        // field even with hint "username" is meaningless without a
+        // password — usually a search bar / composer false positive.
+        val hasPassword = parsed.fields.any { it.kind == FieldKind.Password }
+        if (!hasPassword) {
+            Log.i(TAG, "  → exit: no password field, not a login form")
             callback.onSuccess(null)
             return
         }
@@ -142,6 +210,22 @@ class PasswortAutofillService : AutofillService() {
             return
         }
         val parsed = parseStructure(structure)
+
+        // Same gating as onFillRequest: never save credentials for
+        // our own package (would prompt for our AddEditScreen) or
+        // for blocklisted noisy apps (Spotify search, WhatsApp
+        // caption, etc.).
+        if (parsed.packageName == packageName) {
+            Log.i(TAG, "onSaveRequest: ignoring self-package")
+            callback.onSuccess()
+            return
+        }
+        if (parsed.packageName in NOISY_APP_BLOCKLIST) {
+            Log.i(TAG, "onSaveRequest: blocklisted package")
+            callback.onSuccess()
+            return
+        }
+
         val (typedUsername, typedPassword) = readTypedValues(structure, parsed)
 
         // Without a password there's nothing useful to save.

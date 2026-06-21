@@ -35,6 +35,7 @@ fun SettingsScreen(
     onHealth: () -> Unit,
     onAudit: () -> Unit,
     onToggleBiometric: (Boolean) -> Unit,
+    onAccessibilityAllowlist: () -> Unit,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
 
@@ -98,6 +99,20 @@ fun SettingsScreen(
                     }
                     context.startActivity(intent)
                 },
+            )
+
+            // Per-app allowlist for the accessibility-fill fallback.
+            // Default-deny: browsers always work, everything else is
+            // silent unless the user explicitly opts the app in here.
+            // Same pattern Bitwarden / 1Password / KeePassDX use.
+            SettingRow(
+                title = "Accessibility-fill apps",
+                subtitle = "Pick the non-browser apps where the accessibility " +
+                    "fallback may operate (Discord, banking apps, …). " +
+                    "Browsers always work; everything else is silent " +
+                    "unless added here. Stops false positives in chat / " +
+                    "search / photo composer screens.",
+                onClick = onAccessibilityAllowlist,
             )
 
             SettingSwitchRow(

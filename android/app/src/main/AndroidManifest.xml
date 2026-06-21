@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+    xmlns:tools="http://schemas.android.com/tools"
+    >
 
     <!-- Required only for the optional HIBP audit screen. We make one
          outbound HTTPS request per audited entry, sending the first 5
@@ -12,6 +13,26 @@
          "tap to fill" / "save credential?" notifications. Runtime-
          requested on Android 13+. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Camera is used only by the in-app QR-code scanner for adding
+         a TOTP secret via QR (ZXing). No background camera access.
+         Runtime-requested when the user taps the QR icon on the
+         Add / Edit entry screen. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+
+    <!-- Required to enumerate installed apps for the accessibility-fill
+         allowlist UI. Android 11+ hides other apps from the package
+         manager by default — without this, the allowlist screen could
+         only see a handful of system apps. Same justification used by
+         Bitwarden, 1Password, KeePassDX: a password manager must be
+         able to show the user which apps they're choosing to autofill
+         in. -->
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
 
     <application
         android:name=".PasswortApp"
@@ -74,6 +95,18 @@
             android:exported="false"
             android:excludeFromRecents="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Launched from the accessibility "Unlock to fill" chip when
+             the vault is locked. Prompts for the master, unlocks,
+             queues a Quick-Fill, then finishAndRemoveTask back to the
+             source app — same task-affinity pattern as SaveActivity. -->
+        <activity
+            android:name=".LockedFillActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Passwort_Manager"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="singleTask" />
 
         <!-- Receives notification taps from PasswortAccessibilityService
              to queue a fill request without bouncing through a
@@ -189,6 +222,15 @@
             android:exported="false"
             android:theme="@style/Theme.Passwort_Manager"
             android:excludeFromRecents="true" />
+
+        <!-- Override ZXing's default sensor orientation so the TOTP
+             QR scanner stays in portrait (the library declares this
+             activity with screenOrientation="sensor" which flips it
+             into landscape on most phones). -->
+        <activity
+            android:name="com.journeyapps.barcodescanner.CaptureActivity"
+            android:screenOrientation="portrait"
+            tools:replace="android:screenOrientation" />
     </application>
 
 </manifest>

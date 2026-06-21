@@ -27,6 +27,7 @@ object AppSettings {
     private const val KEY_BIOMETRIC_ENABLED = "biometric_enabled"
     private const val KEY_WRAPPED_MASTER_IV = "wrapped_master_iv"
     private const val KEY_WRAPPED_MASTER_CT = "wrapped_master_ct"
+    private const val KEY_A11Y_ALLOWED_APPS = "a11y_allowed_apps"
 
     const val DEFAULT_AUTO_LOCK_MIN = 5
     private val ALLOWED_AUTO_LOCK_MIN = listOf(1, 5, 15, 30, 0) // 0 = never
@@ -52,6 +53,29 @@ object AppSettings {
     var biometricEnabled: Boolean
         get() = prefs.getBoolean(KEY_BIOMETRIC_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_BIOMETRIC_ENABLED, value).apply()
+
+    /** Packages where the accessibility-fill fallback may operate.
+     *  Default-deny: browsers (hardcoded in
+     *  [PasswortAccessibilityService.BROWSER_PACKAGES]) are always
+     *  allowed; every other app must be in this set to receive
+     *  autofill chips / save prompts. Same approach Bitwarden /
+     *  1Password / KeePassDX use to prevent misfires in chat apps,
+     *  search bars, etc. */
+    var accessibilityAllowedApps: Set<String>
+        get() = prefs.getStringSet(KEY_A11Y_ALLOWED_APPS, emptySet())!!.toSet()
+        set(value) = prefs.edit().putStringSet(KEY_A11Y_ALLOWED_APPS, value).apply()
+
+    fun addAccessibilityAllowedApp(pkg: String) {
+        val current = accessibilityAllowedApps.toMutableSet()
+        current.add(pkg)
+        accessibilityAllowedApps = current
+    }
+
+    fun removeAccessibilityAllowedApp(pkg: String) {
+        val current = accessibilityAllowedApps.toMutableSet()
+        current.remove(pkg)
+        accessibilityAllowedApps = current
+    }
 
     /**
      * The master password is encrypted with a Keystore AES-GCM key

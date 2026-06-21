@@ -1452,6 +1452,7 @@ impl App {
 
         let mut next: Option<Screen> = None;
         let mut copy_request: Option<usize> = None;
+        let mut copy_username_request: Option<usize> = None;
         let mut totp_copy_request: Option<String> = None;
         let mut lock_request = false;
 
@@ -1741,10 +1742,22 @@ impl App {
                         if account.username.is_empty() {
                             ui.colored_label(COLOR_MUTED, "Stored credential");
                         } else {
-                            ui.colored_label(
-                                COLOR_MUTED,
-                                format!("Username: {}", account.username),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    COLOR_MUTED,
+                                    format!("Username: {}", account.username),
+                                );
+                                if ui
+                                    .add_sized(
+                                        egui::vec2(60.0, 22.0),
+                                        egui::Button::new("Copy"),
+                                    )
+                                    .on_hover_text("Copy the username / email")
+                                    .clicked()
+                                {
+                                    copy_username_request = Some(idx);
+                                }
+                            });
                         }
                         if !account.url.is_empty() {
                             ui.add_space(4.0);
@@ -2024,6 +2037,23 @@ impl App {
                         *clipboard_clear_at = Some(Instant::now() + CLIPBOARD_CLEAR);
                         *info =
                             format!("Copied. Clears in {}s.", CLIPBOARD_CLEAR.as_secs());
+                        error.clear();
+                    }
+                    Err(e) => *error = format!("Clipboard error: {}", e),
+                }
+            }
+        }
+
+        if let Some(idx) = copy_username_request {
+            if idx < session.accounts.len() {
+                let user = session.accounts[idx].username.clone();
+                match copy_to_clipboard(&user) {
+                    Ok(_) => {
+                        // Usernames / emails are less sensitive than
+                        // passwords — no auto-clear timer. The same
+                        // clear-on-next-copy behavior applies via the
+                        // shared clipboard.
+                        *info = String::from("Username copied.");
                         error.clear();
                     }
                     Err(e) => *error = format!("Clipboard error: {}", e),

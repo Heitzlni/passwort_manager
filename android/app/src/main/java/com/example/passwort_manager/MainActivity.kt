@@ -107,6 +107,8 @@ private sealed class Screen {
     data class Health(val previous: Screen) : Screen()
     /** Online HIBP audit. */
     data class Audit(val previous: Screen) : Screen()
+    /** Per-app allowlist for the accessibility-fill fallback. */
+    data class AccessibilityAllowlist(val previous: Screen) : Screen()
 }
 
 @Composable
@@ -331,6 +333,9 @@ private fun AppRoot(
             onHealth = { screen = Screen.Health(previous = s) },
             onAudit = { screen = Screen.Audit(previous = s) },
             onToggleBiometric = { /* Real unlock-flow wiring in phase 2.5 step 3 */ },
+            onAccessibilityAllowlist = {
+                screen = Screen.AccessibilityAllowlist(previous = s)
+            },
         )
         if (showChangeMasterDialog) {
             ChangeMasterDialog(
@@ -432,6 +437,12 @@ private fun AppRoot(
         AuditScreen(accounts = accounts, onBack = { screen = s.previous })
         return
     }
+    if (screen is Screen.AccessibilityAllowlist) {
+        val s = screen as Screen.AccessibilityAllowlist
+        androidx.activity.compose.BackHandler { screen = s.previous }
+        AccessibilityAllowlistScreen(onBack = { screen = s.previous })
+        return
+    }
     if (screen is Screen.EditEntry) {
         val s = screen as Screen.EditEntry
         val list = VaultState.accounts.value
@@ -487,6 +498,7 @@ private fun AppRoot(
                 is Screen.EditEntry,
                 is Screen.Health,
                 is Screen.Audit,
+                is Screen.AccessibilityAllowlist,
                 is Screen.PickAndFill -> {
                     // Already handled by the early-return blocks above —
                     // unreachable here but the compiler insists on
